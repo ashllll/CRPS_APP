@@ -62,7 +62,9 @@ fun InfoScreen(viewModel: MainViewModel) {
     val dynamic = rawDynamic.takeUnless { interrupted }
 
     val connected = connectionState == BleManager.STATE_CONNECTED
-    val hasData = connected && static != null
+    // 静态信息与动态状态寄存器分别判空：静态采集超时不应连带藏掉动态寄存器
+    val hasStatic = connected && static != null
+    val hasRegisters = connected && dynamic != null
 
     Column(
         modifier = Modifier
@@ -70,9 +72,9 @@ fun InfoScreen(viewModel: MainViewModel) {
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 8.dp),
     ) {
-        // 空状态
+        // 空状态：两类数据都没有时显示
         AnimatedVisibility(
-            visible = !hasData,
+            visible = !hasStatic && !hasRegisters,
             enter = fadeIn(tween(220)),
             exit = fadeOut(tween(140)),
         ) {
@@ -88,26 +90,32 @@ fun InfoScreen(viewModel: MainViewModel) {
 
         // 电源信息卡
         AnimatedVisibility(
-            visible = hasData,
+            visible = hasStatic,
+            enter = fadeIn(tween(260)),
+            exit = fadeOut(tween(160)),
+        ) {
+            InfoCard {
+                InfoRow(stringResource(R.string.manufacturer), static?.midDisplay)
+                InfoRow(stringResource(R.string.model), static?.mmDisplay)
+                InfoRow(stringResource(R.string.rated_power), static?.rpmax?.let { "${(it).toInt()} W" })
+                InfoRow(stringResource(R.string.rated_current), static?.rimax?.let { "${it.toInt()} A" })
+                InfoRow(stringResource(R.string.pmbus_version), static?.prevDisplay)
+                InfoRow(stringResource(R.string.serial_number), static?.msnDisplay)
+                InfoRow(stringResource(R.string.manufacture_location), static?.mlocDisplay)
+                InfoRow(stringResource(R.string.manufacture_date), static?.mdateDisplay)
+                InfoRow(stringResource(R.string.firmware_version), static?.mrevDisplay)
+                InfoRow(stringResource(R.string.ambient_otp), static?.rt1?.let { "${it.toInt()} °C" })
+                InfoRow(stringResource(R.string.hotspot_otp), static?.rt2?.let { "${it.toInt()} °C" })
+            }
+        }
+
+        // 状态寄存器卡（动态数据，与静态采集相互独立）
+        AnimatedVisibility(
+            visible = hasRegisters,
             enter = fadeIn(tween(260)),
             exit = fadeOut(tween(160)),
         ) {
             Column {
-                InfoCard {
-                    InfoRow(stringResource(R.string.manufacturer), static?.midDisplay)
-                    InfoRow(stringResource(R.string.model), static?.mmDisplay)
-                    InfoRow(stringResource(R.string.rated_power), static?.rpmax?.let { "${(it).toInt()} W" })
-                    InfoRow(stringResource(R.string.rated_current), static?.rimax?.let { "${it.toInt()} A" })
-                    InfoRow(stringResource(R.string.pmbus_version), static?.prevDisplay)
-                    InfoRow(stringResource(R.string.serial_number), static?.msnDisplay)
-                    InfoRow(stringResource(R.string.manufacture_location), static?.mlocDisplay)
-                    InfoRow(stringResource(R.string.manufacture_date), static?.mdateDisplay)
-                    InfoRow(stringResource(R.string.firmware_version), static?.mrevDisplay)
-                    InfoRow(stringResource(R.string.ambient_otp), static?.rt1?.let { "${it.toInt()} °C" })
-                    InfoRow(stringResource(R.string.hotspot_otp), static?.rt2?.let { "${it.toInt()} °C" })
-                }
-
-                // 状态寄存器卡
                 Text(
                     text = stringResource(R.string.status_registers),
                     style = MaterialTheme.typography.titleMedium,
@@ -122,24 +130,24 @@ fun InfoScreen(viewModel: MainViewModel) {
                         StatusRow(stringResource(R.string.status_fans), d.sf, d.valid != null)
                     }
                 }
-
-                // 静态信息中断提示
-                AnimatedVisibility(
-                    visible = staticInterrupted && connected,
-                    enter = fadeIn(tween(220)) + expandVertically(tween(260)),
-                    exit = fadeOut(tween(160)) + shrinkVertically(tween(220)),
-                ) {
-                    Text(
-                        text = stringResource(R.string.static_interrupted),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp)
-                            .padding(horizontal = 8.dp, vertical = 8.dp),
-                    )
-                }
             }
+        }
+
+        // 静态信息中断提示：采集超时时 static 会被置空，故必须放在 hasStatic 块外才看得见
+        AnimatedVisibility(
+            visible = staticInterrupted && connected,
+            enter = fadeIn(tween(220)) + expandVertically(tween(260)),
+            exit = fadeOut(tween(160)) + shrinkVertically(tween(220)),
+        ) {
+            Text(
+                text = stringResource(R.string.static_interrupted),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            )
         }
 
         // 版本信息

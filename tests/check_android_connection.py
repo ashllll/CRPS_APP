@@ -8,8 +8,9 @@ build.mkdir(parents=True, exist_ok=True)
 toolchain = Path(os.environ.get('CRPS_ANDROID_TOOLCHAIN', str(ROOT/'build/host-regression/toolchain')))
 package = ROOT/'app/src/main/java/cn/ntit/crps_compose'
 source = (package/'ble/BleManager.kt').read_text()
+progress = re.search(r'^enum class ConnectionProgress[^\n]*', source, re.M).group()
 def function(name):
-    match = re.search(r'^    private fun '+name+r'\([^\n]*\)[^\n]*\{\n.*?^    \}', source, re.M | re.S)
+    match = re.search(r'^    (?:private )?fun '+name+r'\([^\n]*\)[^\n]*\{\n.*?^    \}', source, re.M | re.S)
     assert match, name
     return match.group()
 callbacks = source.split('    private val gattCallback =',1)[1].split('    // ==================== 内部方法',1)[0]
@@ -26,9 +27,16 @@ import kotlinx.coroutines.test.*
 import org.json.JSONObject
 import java.util.UUID
 import java.util.Collections
+'''+progress+r'''
 object Log {fun w(t:String,m:String,e:Exception?=null){}}
 object SystemClock {fun elapsedRealtime()=100L}
 object BluetoothProfile {const val STATE_CONNECTED=2;const val STATE_DISCONNECTED=0}
+class BluetoothDevice(val address:String="A",var bondState:Int=BOND_NONE,val name:String?="CRPS Monitor_A"){
+ companion object{const val BOND_NONE=10;const val BOND_BONDING=11;const val BOND_BONDED=12}
+}
+open class ScanCallback{open fun onScanResult(type:Int,result:ScanResult){};open fun onScanFailed(code:Int){}}
+class ScanResult(val device:BluetoothDevice,val rssi:Int=-50)
+class BluetoothLeScanner{fun stopScan(callback:ScanCallback){}}
 class BluetoothGattCharacteristic(val uuid:UUID,var properties:Int=18){
  var value:ByteArray?=null;var writeType=0;var hasDescriptor=true
  val descriptor=BluetoothGattDescriptor(this)
@@ -45,6 +53,7 @@ class BluetoothGattService{
 class BluetoothGatt{
  companion object{const val GATT_SUCCESS=0}
  val service=BluetoothGattService();val operations=mutableListOf<String>()
+ val device=BluetoothDevice()
  var servicePresent=true;var mtuResult=true;var discoverResult=true;var descriptorResult=true
  fun getService(id:UUID)=service.takeIf{servicePresent}
  fun requestMtu(mtu:Int):Boolean{operations+="mtu";return mtuResult}
@@ -71,24 +80,36 @@ class Harness{
  val CHAR_STATIC_UUID=UUID.fromString("00002a58-0000-1000-8000-00805f9b34fb")
  val CCCD_UUID=UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
  val STATE_CONNECTING=2;val STATE_CONNECTED=3;val STATE_DISCONNECTED=0
+ val STATE_SCANNING=1;val DEVICE_NAME_PREFIX="CRPS Monitor_"
  val MTU_SIZE=247;val GATT_OP_TIMEOUT_MS=60000L;val TAG="test"
  val _connectionState=MutableStateFlow(STATE_CONNECTING)
+ val _connectionProgress=MutableStateFlow(ConnectionProgress.CONNECTING)
  val _dynamicData=MutableStateFlow<DynamicData?>(null);val _staticData=MutableStateFlow<StaticData?>(null)
  val _staticPackets=MutableSharedFlow<Unit>(extraBufferCapacity=1)
  val _connectedDevice=MutableStateFlow<String?>(null)
+ data class ScannedDevice(val name:String,val address:String,val rssi:Int)
+ val _scannedDevices=MutableStateFlow(listOf(ScannedDevice("CRPS Monitor_A","A",0)))
+ val _scanFinishedEmpty=MutableStateFlow(false)
+ var isScanning=false;var activeScanCallback:ScanCallback?=null
+ var scanner:BluetoothLeScanner?=BluetoothLeScanner();var scanTimeoutJob:Job?=null
  private val jsonBufferData=JsonFrameBuffer();private val jsonBufferStatic=JsonFrameBuffer()
  var gatt:BluetoothGatt?=BluetoothGatt();var sessionId=1L
  var servicesRequested=false;var servicesReady=false;var controlReady=false;var receivedDynamic=false
+ var pairingInProgress=false
+ var reconnectRequiresBond=false;var deviceBonded=true
+ fun isDeviceBonded(address:String)=deviceBonded
  var currentMtu=23;var reconnectAttempts=0;var userInitiatedDisconnect=false
  val pendingSubscriptions=mutableSetOf<UUID>()
  val gattQueue=Collections.synchronizedList(ArrayList<Runnable>());var gattBusy=false
  var reconnectJob:Job?=null;var reconnectTimeoutJob:Job?=null;var gattOpTimeoutJob:Job?=null
  var powerWriteCallback:((Boolean)->Unit)?=null
  val errors=mutableListOf<String>()
+ val MAX_RECONNECT_ATTEMPTS=3;val RECONNECT_DELAY_MS=2000L
+ var lastConnectedAddress:String?="A";var reconnectCalls=0
+ fun doConnect(address:String){reconnectCalls++}
  fun setConnectionState(s:Int){_connectionState.value=s}
  fun updateConnectedDevice(){_connectedDevice.value="peer"}
  fun postError(message:String){errors+=message}
- fun handleUnexpectedDisconnect(){failConnection("disconnected")}
  init{for(id in listOf(CHAR_DATA_UUID,CHAR_STATIC_UUID,CHAR_CTRL_UUID))gatt!!.service.chars[id]=BluetoothGattCharacteristic(id)
   gatt!!.service.chars[CHAR_CTRL_UUID]!!.properties=10}
  fun callback()=gattCallback
@@ -100,8 +121,11 @@ class Harness{
  fun enqueue(r:Runnable)=enqueueGattOperation(r)
  fun next()=processNextGattOperation()
  fun drop(){disconnectGatt();setConnectionState(STATE_DISCONNECTED)}
+ fun bond(device:BluetoothDevice,previous:Int,state:Int,session:Long=sessionId,expected:BluetoothGatt?=gatt)=handleBondStateChanged(device,previous,state,session,expected)
+ fun scan():ScanCallback{isScanning=true;_scanFinishedEmpty.value=false;_connectionState.value=STATE_SCANNING;_scannedDevices.value=emptyList();return createScanCallback().also{activeScanCallback=it}}
+ fun naturalScanEnd(callback:ScanCallback)=finishScan(callback)
  private val gattCallback = '''+callbacks+'\n'+'\n'.join(function(n) for n in [
- 'disconnectGatt','discoverServices','failConnection','markReady','enableNotification','tryParseAndDispatch',
+ 'createScanCallback','finishScan','stopScanInternal','stopScan','disconnectGatt','discoverServices','failConnection','markReady','updateConnectionProgress','handleBondStateChanged','handleUnexpectedDisconnect','enableNotification','tryParseAndDispatch',
  'parseAndDispatch','enqueueGattOperation','processNextGattOperation'])+r'''
 }
 fun main()=runTest{
@@ -125,6 +149,7 @@ fun main()=runTest{
    check(x.gatt==null&&x._connectionState.value==0&&x.errors.isNotEmpty())
   }
   val stale=harness();val old=stale.gatt!!;stale.start();stale.drop()
+  check(stale._scannedDevices.value.isEmpty())
   stale.callback().onMtuChanged(old,247,0);stale.callback().onServicesDiscovered(old,0)
   stale.callback().onCharacteristicRead(old,old.service.chars[stale.CHAR_CTRL_UUID]!!,0)
   check(stale._connectionState.value==0&&stale.gatt==null)
@@ -134,6 +159,55 @@ fun main()=runTest{
   legacy.start();check(legacy._connectionState.value==2);legacy.dynamic();check(legacy._connectionState.value==3)
   check(peer.operations.count{it=="discover"}==1&&"read" !in peer.operations)
   println("PASS Android failed setup/auth and stale callbacks cannot become ready; legacy first-packet gate and MTU fallback remain")
+  val pairing=harness();val pairGatt=pairing.gatt!!;val target=pairGatt.device
+  target.bondState=BluetoothDevice.BOND_BONDING
+  pairing.bond(target,10,11);check(pairing._connectionProgress.value==ConnectionProgress.FIRST_PAIRING)
+  val other=BluetoothDevice("B",10);pairing.bond(other,11,10)
+  check(pairing.gatt===pairGatt)
+  target.bondState=BluetoothDevice.BOND_BONDED
+  pairing.bond(target,11,10);check(pairing.gatt===pairGatt)
+  pairing.bond(target,11,12);check(pairing._connectionProgress.value==ConnectionProgress.VERIFYING)
+  pairing.start();pairing.subscribed();pairing.callback().onCharacteristicRead(pairGatt,pairGatt.service.chars[pairing.CHAR_CTRL_UUID]!!,0)
+  check(pairing._connectionProgress.value==ConnectionProgress.WAITING_FOR_DATA&&pairing._connectionState.value==2)
+  pairing.dynamic();check(pairing._connectionState.value==3)
+  val canceled=harness();val canceledGatt=canceled.gatt!!;val canceledDevice=canceledGatt.device
+  canceledDevice.bondState=11;canceled.bond(canceledDevice,10,11)
+  canceledDevice.bondState=10;canceled.bond(canceledDevice,11,10)
+  advanceTimeBy(3000);check(canceled.gatt==null&&canceled._connectionState.value==0&&canceled.reconnectCalls==0)
+  check(canceled.errors.single().contains("配对已取消或失败"))
+  val interrupted=harness();val interruptedGatt=interrupted.gatt!!
+  interruptedGatt.device.bondState=11;interrupted.bond(interruptedGatt.device,10,11)
+  interrupted.callback().onConnectionStateChange(interruptedGatt,0,0)
+  advanceTimeBy(3000);check(interrupted.gatt==null&&interrupted.reconnectCalls==0)
+  val changed=harness();val oldGatt=changed.gatt!!;val oldSession=changed.sessionId
+  changed.drop();changed.gatt=BluetoothGatt();changed._connectionState.value=2
+  oldGatt.device.bondState=11;changed.bond(oldGatt.device,10,11,oldSession,oldGatt)
+  check(!changed.pairingInProgress&&changed._connectionProgress.value==ConnectionProgress.CONNECTING)
+  val reconnect=harness();val reconnectGatt=reconnect.gatt!!;reconnectGatt.device.bondState=12
+  reconnect.start();check(reconnect._connectionProgress.value==ConnectionProgress.VERIFYING)
+  reconnect.callback().onConnectionStateChange(reconnectGatt,0,0)
+  advanceTimeBy(2001);check(reconnect.reconnectCalls==1)
+  for(removeBeforeDelay in listOf(false,true)){
+   val removed=harness();removed.reconnectRequiresBond=true
+   if(removeBeforeDelay)removed.deviceBonded=false
+   removed.callback().onConnectionStateChange(removed.gatt!!,0,0)
+   removed.deviceBonded=false;advanceTimeBy(2001)
+   check(removed.reconnectCalls==0&&removed._connectionState.value==0&&removed.errors.single().contains("绑定已移除"))
+  }
+  println("PASS actual target bond progress, no-PIN bonded verification, real-data readiness, canceled pairing without auto retry, stale/non-target bond rejection and normal reconnect")
+  val scanning=harness();val oldScan=scanning.scan();scanning.stopScan();val newScan=scanning.scan()
+  oldScan.onScanResult(0,ScanResult(BluetoothDevice("OLD")));oldScan.onScanFailed(1)
+  check(scanning.isScanning&&scanning._scannedDevices.value.isEmpty()&&scanning.errors.isEmpty())
+  newScan.onScanResult(0,ScanResult(BluetoothDevice("NEW")));scanning.naturalScanEnd(newScan)
+  check(scanning._scannedDevices.value.single().address=="NEW"&&scanning._connectionState.value==0&&!scanning._scanFinishedEmpty.value)
+  val emptyScan=scanning.scan();scanning.naturalScanEnd(emptyScan);check(scanning._scanFinishedEmpty.value)
+  val failedScan=scanning.scan();check(!scanning._scanFinishedEmpty.value)
+  failedScan.onScanFailed(2);check(!scanning.isScanning&&scanning._connectionState.value==0&&!scanning._scanFinishedEmpty.value)
+  val canceledScan=scanning.scan();scanning.stopScan();scanning.naturalScanEnd(canceledScan);check(!scanning._scanFinishedEmpty.value)
+  val latestScan=scanning.scan();scanning.naturalScanEnd(emptyScan);check(scanning.isScanning&&!scanning._scanFinishedEmpty.value)
+  scanning.naturalScanEnd(latestScan);check(scanning._scanFinishedEmpty.value)
+  scanning.drop();check(!scanning._scanFinishedEmpty.value)
+  println("PASS stopped scan callbacks cannot populate or stop a newer search; natural scan completion retains selectable results")
   val queue=harness();queue.gattBusy=true;queue.enqueue(Runnable{queue.next()});queue.enqueue(Runnable{})
   queue.next();advanceTimeBy(59000);queue.next();queue.enqueue(Runnable{})
   advanceTimeBy(1001);check(queue.gatt!=null)

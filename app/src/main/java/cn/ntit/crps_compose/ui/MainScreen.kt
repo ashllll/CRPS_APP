@@ -96,6 +96,8 @@ fun MainScreen(viewModel: MainViewModel) {
     val connectionState by viewModel.connectionState.collectAsState()
     val preset by viewModel.presetIndex.collectAsState()
     val darkMode by viewModel.darkMode.collectAsState()
+    val powerRequest by viewModel.powerRequest.collectAsState()
+    val powerTimeout = powerRequest?.timedOut == true
 
     // ============ 权限流程 ============
     val requiredPermissions: Array<String> =
@@ -164,6 +166,20 @@ fun MainScreen(viewModel: MainViewModel) {
             )
             if (result == SnackbarResult.ActionPerformed) {
                 viewModel.retry()
+            }
+        }
+    }
+
+    // 电源命令超时 → 全局 Snackbar：任意页面都能看到并可重试（原来只在控制页显示）
+    LaunchedEffect(powerTimeout) {
+        if (powerTimeout) {
+            val result = snackbarHostState.showSnackbar(
+                message = context.getString(R.string.operation_timeout),
+                actionLabel = context.getString(R.string.retry),
+                withDismissAction = true,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                viewModel.confirmPowerRetry()
             }
         }
     }

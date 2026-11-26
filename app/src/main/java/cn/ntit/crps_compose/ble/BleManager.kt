@@ -41,6 +41,8 @@ import org.json.JSONObject
 import java.util.Collections
 import java.util.UUID
 
+enum class ConnectionProgress { CONNECTING, FIRST_PAIRING, VERIFYING, WAITING_FOR_DATA }
+
 /**
  * BLE 管理器（协程化重写）。
  *
@@ -97,8 +99,14 @@ class BleManager private constructor(context: Context) {
     private val _connectionState = MutableStateFlow(STATE_DISCONNECTED)
     val connectionState: StateFlow<Int> = _connectionState.asStateFlow()
 
+    private val _connectionProgress = MutableStateFlow(ConnectionProgress.CONNECTING)
+    val connectionProgress: StateFlow<ConnectionProgress> = _connectionProgress.asStateFlow()
+
     private val _scannedDevices = MutableStateFlow<List<ScannedDevice>>(emptyList())
     val scannedDevices: StateFlow<List<ScannedDevice>> = _scannedDevices.asStateFlow()
+
+    private val _scanFinishedEmpty = MutableStateFlow(false)
+    val scanFinishedEmpty: StateFlow<Boolean> = _scanFinishedEmpty.asStateFlow()
 
     /** 当前已连接设备（含名称），供 UI 在自动连接/重连时也能显示选中设备 */
     private val _connectedDevice = MutableStateFlow<ScannedDevice?>(null)
@@ -127,6 +135,7 @@ class BleManager private constructor(context: Context) {
     private val bluetoothAdapter: BluetoothAdapter? = bluetoothManager.adapter
 
     private var scanner: BluetoothLeScanner? = null
+    private var activeScanCallback: ScanCallback? = null
     private var gatt: BluetoothGatt? = null
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -135,11 +144,12 @@ class BleManager private constructor(context: Context) {
     private var lastConnectedAddress: String? = null
     private var isScanning = false
     private var userInitiatedDisconnect = false
-    private var currentMtu = 23
     private var servicesRequested = false
     private var servicesReady = false
     private var controlReady = false
     private var receivedDynamic = false
+    private var pairingInProgress = false
+    private var reconnectRequiresBond = false
     private var powerWriteCallback: ((Boolean) -> Unit)? = null
     private val pendingSubscriptions = mutableSetOf<UUID>()
 
@@ -163,30 +173,46 @@ class BleManager private constructor(context: Context) {
         override fun onReceive(context: Context?, intent: Intent?) {
             val state = intent?.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
             if (state == BluetoothAdapter.STATE_OFF) {
-                if (_connectionState.value == STATE_CONNECTED ||
-                    _connectionState.value == STATE_CONNECTING
-                ) {
-                    userInitiatedDisconnect = true
-                    disconnectGatt()
-                    setConnectionState(STATE_DISCONNECTED)
-                    postError("蓝牙已关闭")
-                }
+                val wasActive = _connectionState.value != STATE_DISCONNECTED
+                disconnect()
+                if (wasActive) postError("蓝牙已关闭")
             }
         }
     }
 
+    private val bondStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+            val previous = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+            val session = sessionId
+            val expectedGatt = gatt
+            scope.launch { handleBondStateChanged(device, previous, state, session, expectedGatt) }
+        }
+    }
+
     init {
-        // minSdk 26，RECEIVER_NOT_EXPORTED 可用；仅监听系统广播
+        // 蓝牙系统广播可能来自独立的蓝牙进程。
         ContextCompat.registerReceiver(
             appContext, bluetoothStateReceiver,
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
-            ContextCompat.RECEIVER_NOT_EXPORTED,
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        ContextCompat.registerReceiver(
+            appContext, bondStateReceiver,
+            IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED),
+            ContextCompat.RECEIVER_EXPORTED,
         )
     }
 
     // ==================== 基础查询 ====================
 
     fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
+
+    fun isDeviceBonded(address: String): Boolean = runCatching {
+        bluetoothAdapter?.getRemoteDevice(address)?.bondState == BluetoothDevice.BOND_BONDED
+    }.getOrDefault(false)
 
     fun getLastConnectedAddress(): String? = lastConnectedAddress
 
@@ -197,15 +223,29 @@ class BleManager private constructor(context: Context) {
     // ==================== 扫描 ====================
 
     fun startScan() {
-        if (bluetoothAdapter == null || !bluetoothAdapter!!.isEnabled) {
-            postError("蓝牙未开启")
+        if (isScanning) return
+        _scannedDevices.value = emptyList()
+        _scanFinishedEmpty.value = false
+        scanner = try {
+            if (bluetoothAdapter?.isEnabled != true) {
+                postError("蓝牙未开启")
+                setConnectionState(STATE_DISCONNECTED)
+                return
+            }
+            bluetoothAdapter.bluetoothLeScanner
+        } catch (e: SecurityException) {
+            postError("扫描失败：缺少蓝牙权限")
+            setConnectionState(STATE_DISCONNECTED)
             return
         }
-        if (isScanning) return
+        if (scanner == null) {
+            postError("蓝牙扫描器不可用，请重新开启蓝牙")
+            setConnectionState(STATE_DISCONNECTED)
+            return
+        }
 
-        scanner = bluetoothAdapter!!.bluetoothLeScanner ?: return
-
-        _scannedDevices.value = emptyList()
+        val callback = createScanCallback()
+        activeScanCallback = callback
         isScanning = true
         setConnectionState(STATE_SCANNING)
 
@@ -218,10 +258,11 @@ class BleManager private constructor(context: Context) {
             .build()
 
         try {
-            scanner!!.startScan(listOf(filter), settings, scanCallback)
+            scanner!!.startScan(listOf(filter), settings, callback)
         } catch (e: SecurityException) {
             postError("扫描失败：缺少蓝牙权限")
             isScanning = false
+            activeScanCallback = null
             setConnectionState(STATE_DISCONNECTED)
             return
         }
@@ -229,17 +270,26 @@ class BleManager private constructor(context: Context) {
         scanTimeoutJob?.cancel()
         scanTimeoutJob = scope.launch {
             delay(SCAN_DURATION_MS)
-            stopScan()
+            finishScan(callback)
         }
+    }
+
+    private fun finishScan(callback: ScanCallback) {
+        if (!isScanning || activeScanCallback !== callback) return
+        stopScan()
+        _scanFinishedEmpty.value = _scannedDevices.value.isEmpty()
     }
 
     /** 内部停止扫描（连接前调用，不改变连接状态） */
     private fun stopScanInternal() {
+        _scanFinishedEmpty.value = false
         if (!isScanning) return
         isScanning = false
+        val callback = activeScanCallback
+        activeScanCallback = null
         scanner?.let { s ->
             try {
-                s.stopScan(scanCallback)
+                if (callback != null) s.stopScan(callback)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to stop scan", e)
             }
@@ -254,8 +304,9 @@ class BleManager private constructor(context: Context) {
         }
     }
 
-    private val scanCallback = object : ScanCallback() {
+    private fun createScanCallback() = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (!isScanning || activeScanCallback !== this) return
             val device: BluetoothDevice = result.device
             val name = device.name ?: return
             if (!name.startsWith(DEVICE_NAME_PREFIX)) return
@@ -268,8 +319,10 @@ class BleManager private constructor(context: Context) {
         }
 
         override fun onScanFailed(errorCode: Int) {
-            isScanning = false
+            if (!isScanning || activeScanCallback !== this) return
             postError("扫描失败: $errorCode")
+            // 立即回到未连接并取消扫描超时，否则 UI 要空等 7s
+            stopScan()
         }
     }
 
@@ -286,6 +339,7 @@ class BleManager private constructor(context: Context) {
         disconnectGatt()
         lastConnectedAddress = address
         reconnectAttempts = 0
+        reconnectRequiresBond = false
         doConnect(address)
     }
 
@@ -309,7 +363,11 @@ class BleManager private constructor(context: Context) {
         }
 
         setConnectionState(STATE_CONNECTING)
+        reconnectRequiresBond = reconnectRequiresBond || device.bondState == BluetoothDevice.BOND_BONDED
         gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        pairingInProgress = device.bondState == BluetoothDevice.BOND_BONDING
+        reconnectRequiresBond = reconnectRequiresBond || pairingInProgress
+        updateConnectionProgress()
         // GATT 创建后复位标志：旧 GATT 的延迟回调由 g != this.gatt 过滤
         userInitiatedDisconnect = false
         val expectedGatt = gatt
@@ -323,6 +381,7 @@ class BleManager private constructor(context: Context) {
 
     fun disconnect() {
         userInitiatedDisconnect = true
+        stopScanInternal()
         reconnectJob?.cancel()
         reconnectTimeoutJob?.cancel()
         disconnectGatt()
@@ -339,8 +398,9 @@ class BleManager private constructor(context: Context) {
         servicesReady = false
         controlReady = false
         receivedDynamic = false
+        pairingInProgress = false
+        _connectionProgress.value = ConnectionProgress.CONNECTING
         pendingSubscriptions.clear()
-        currentMtu = 23
         gatt?.let {
             it.disconnect()
             it.close()
@@ -356,6 +416,8 @@ class BleManager private constructor(context: Context) {
         _dynamicData.value = null
         _staticData.value = null
         _connectedDevice.value = null
+        _scannedDevices.value = emptyList()
+        _scanFinishedEmpty.value = false
     }
 
     // ==================== 写入控制 ====================
@@ -396,6 +458,7 @@ class BleManager private constructor(context: Context) {
                 } else if (newState == BluetoothProfile.STATE_CONNECTED) {
                     userInitiatedDisconnect = false
                     reconnectJob?.cancel()
+                    updateConnectionProgress()
                     if (!g.requestMtu(MTU_SIZE)) discoverServices(g)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (!userInitiatedDisconnect) {
@@ -410,7 +473,6 @@ class BleManager private constructor(context: Context) {
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             scope.launch {
                 if (g !== gatt) return@launch
-                currentMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
                 discoverServices(g)
             }
         }
@@ -432,6 +494,7 @@ class BleManager private constructor(context: Context) {
                 }
                 if (g !== gatt) return@launch
                 servicesReady = true
+                updateConnectionProgress()
                 if ((control.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
                     enqueueGattOperation {
                         if (g === gatt && !g.readCharacteristic(control)) failConnection("无法验证控制连接")
@@ -519,13 +582,38 @@ class BleManager private constructor(context: Context) {
     }
 
     private fun markReady() {
+        updateConnectionProgress()
         if (gatt != null && servicesReady && controlReady && receivedDynamic && pendingSubscriptions.isEmpty() &&
             _connectionState.value == STATE_CONNECTING) {
             reconnectTimeoutJob?.cancel()
             reconnectAttempts = 0
+            reconnectRequiresBond = reconnectRequiresBond || gatt?.device?.bondState == BluetoothDevice.BOND_BONDED
             updateConnectedDevice()
             setConnectionState(STATE_CONNECTED)
         }
+    }
+
+    private fun updateConnectionProgress() {
+        if (_connectionState.value != STATE_CONNECTING) return
+        _connectionProgress.value = when {
+            gatt?.device?.bondState == BluetoothDevice.BOND_BONDING -> ConnectionProgress.FIRST_PAIRING
+            servicesReady && controlReady && pendingSubscriptions.isEmpty() -> ConnectionProgress.WAITING_FOR_DATA
+            servicesReady || gatt?.device?.bondState == BluetoothDevice.BOND_BONDED -> ConnectionProgress.VERIFYING
+            else -> ConnectionProgress.CONNECTING
+        }
+    }
+
+    private fun handleBondStateChanged(device: BluetoothDevice, previous: Int, state: Int, session: Long, expectedGatt: BluetoothGatt?) {
+        if (session != sessionId || expectedGatt == null || expectedGatt !== gatt ||
+            _connectionState.value != STATE_CONNECTING || device.address != expectedGatt.device.address ||
+            state != device.bondState) return
+        if (state == BluetoothDevice.BOND_NONE && previous == BluetoothDevice.BOND_BONDING && pairingInProgress) {
+            failConnection("配对已取消或失败，请重新连接")
+            return
+        }
+        pairingInProgress = state == BluetoothDevice.BOND_BONDING
+        reconnectRequiresBond = reconnectRequiresBond || pairingInProgress || state == BluetoothDevice.BOND_BONDED
+        updateConnectionProgress()
     }
 
     private fun enableNotification(g: BluetoothGatt, service: BluetoothGattService, charUuid: UUID): Boolean {
@@ -569,6 +657,14 @@ class BleManager private constructor(context: Context) {
     }
 
     private fun handleUnexpectedDisconnect() {
+        if (pairingInProgress || gatt?.device?.bondState == BluetoothDevice.BOND_BONDING) {
+            failConnection("配对期间连接已断开，请重新连接")
+            return
+        }
+        if (reconnectRequiresBond && lastConnectedAddress?.let { isDeviceBonded(it) } != true) {
+            failConnection("设备绑定已移除，请重新选择设备")
+            return
+        }
         disconnectGatt()
         if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS && lastConnectedAddress != null) {
             reconnectAttempts++
@@ -578,7 +674,12 @@ class BleManager private constructor(context: Context) {
             reconnectJob = scope.launch {
                 delay(RECONNECT_DELAY_MS)
                 if (!userInitiatedDisconnect && lastConnectedAddress != null) {
-                    doConnect(lastConnectedAddress!!)
+                    val address = lastConnectedAddress!!
+                    if (reconnectRequiresBond && !isDeviceBonded(address)) {
+                        failConnection("设备绑定已移除，请重新选择设备")
+                    } else {
+                        doConnect(address)
+                    }
                 }
             }
         } else {

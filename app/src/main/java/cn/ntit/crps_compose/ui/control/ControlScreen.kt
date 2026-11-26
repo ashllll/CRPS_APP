@@ -40,58 +40,41 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Air
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExposedDropdownMenuBox
-import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import cn.ntit.crps_compose.R
 import cn.ntit.crps_compose.ble.BleManager
+import cn.ntit.crps_compose.ble.ConnectionProgress
 import cn.ntit.crps_compose.ui.components.AnimatedNumber
 import cn.ntit.crps_compose.util.NumberFormatter
 import cn.ntit.crps_compose.viewmodel.MainViewModel
 
 /** 控制页：设备连接 + 电源开关 + AC/DC 读数 + 温度 */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ControlScreen(viewModel: MainViewModel) {
     val connectionState by viewModel.connectionState.collectAsState()
     val devices by viewModel.scannedDevices.collectAsState()
     val connectedDevice by viewModel.connectedDevice.collectAsState()
+    val connectionProgress by viewModel.connectionProgress.collectAsState()
     val rawDynamic by viewModel.dynamicData.collectAsState()
     val interrupted by viewModel.dataInterrupted.collectAsState()
     val dynamic = rawDynamic.takeUnless { interrupted }
@@ -102,42 +85,14 @@ fun ControlScreen(viewModel: MainViewModel) {
         dynamic.valid == null -> R.string.collection_unknown
         else -> null
     }
-    val powerPending by viewModel.powerPending.collectAsState()
-    val powerTimeout by viewModel.powerTimeout.collectAsState()
+    val powerRequest by viewModel.powerRequest.collectAsState()
 
-    val context = LocalContext.current
-    val snackbarHostState = remember { SnackbarHostState() }
     val connected = connectionState == BleManager.STATE_CONNECTED
 
-    // 电源开关本地状态
-    var pendingTarget by remember { mutableStateOf<Boolean?>(null) }
-    var lastTarget by rememberSaveable { mutableStateOf(false) }
-
-    // 设备选择
-    var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
-    var deviceMenuExpanded by remember { mutableStateOf(false) }
-
-    // 电源命令超时提示（含重试）
-    LaunchedEffect(powerTimeout) {
-        if (powerTimeout) {
-            val r = snackbarHostState.showSnackbar(
-                message = context.getString(R.string.operation_timeout),
-                actionLabel = context.getString(R.string.retry),
-                withDismissAction = true,
-            )
-            if (r == androidx.compose.material3.SnackbarResult.ActionPerformed) {
-                viewModel.confirmPowerRetry()
-            }
-        }
-    }
-
-    // 命令被确认/超时后清除 pending 视觉状态
-    LaunchedEffect(powerPending) {
-        if (!powerPending) pendingTarget = null
-    }
+    val scanFinishedEmpty by viewModel.scanFinishedEmpty.collectAsState()
 
     // 去掉内层 Scaffold：外层 MainScreen 已处理上下栏 insets，
-    // 这里用 Box + SnackbarHost 承载全局 Snackbar 与断连遮罩，结构更干净
+    // 这里用 Box 只承载断连遮罩；Snackbar 统一走 MainScreen 的全局 host
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -185,101 +140,98 @@ fun ControlScreen(viewModel: MainViewModel) {
                     StatusPill(state = connectionState)
                 }
 
-                // 设备选择 + 扫描按钮
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp),
-                ) {
-                    ExposedDropdownMenuBox(
-                        expanded = deviceMenuExpanded,
-                        onExpandedChange = { deviceMenuExpanded = it },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        OutlinedTextField(
-                            value = connectedDevice?.name
-                                ?: devices.firstOrNull { it.address == selectedAddress }?.name
-                                ?: stringResource(R.string.select_device),
-                            onValueChange = {},
-                            readOnly = true,
-                            singleLine = true,
-                            label = { Text(stringResource(R.string.select_device)) },
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceMenuExpanded) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(),
+                when {
+                    connected -> {
+                        Text(
+                            text = connectedDevice?.name ?: stringResource(R.string.connected_device_unknown),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 14.dp),
                         )
-                        ExposedDropdownMenu(
-                            expanded = deviceMenuExpanded,
-                            onDismissRequest = { deviceMenuExpanded = false },
+                        Button(
+                            onClick = viewModel::disconnect,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        ) { Text(stringResource(R.string.disconnect)) }
+                    }
+                    connectionState == BleManager.STATE_CONNECTING -> {
+                        val progressText = when (connectionProgress) {
+                            ConnectionProgress.CONNECTING -> R.string.progress_connecting
+                            ConnectionProgress.FIRST_PAIRING -> R.string.progress_first_pairing
+                            ConnectionProgress.VERIFYING -> R.string.progress_verifying
+                            ConnectionProgress.WAITING_FOR_DATA -> R.string.progress_waiting_data
+                        }
+                        Text(
+                            text = stringResource(progressText),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 14.dp),
+                        )
+                        if (connectionProgress == ConnectionProgress.FIRST_PAIRING) {
+                            Text(
+                                text = stringResource(R.string.enter_board_code),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
+                        Button(
+                            onClick = viewModel::disconnect,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        ) { Text(stringResource(R.string.cancel_connection)) }
+                    }
+                    connectionState == BleManager.STATE_SCANNING -> {
+                        Text(
+                            text = stringResource(R.string.scanning),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(top = 14.dp),
+                        )
+                        Button(
+                            onClick = viewModel::disconnect,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        ) { Text(stringResource(R.string.cancel_search)) }
+                    }
+                    else -> {
+                        Button(
+                            onClick = viewModel::retry,
+                            shape = RoundedCornerShape(24.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                        ) { Text(stringResource(R.string.find_device)) }
+
+                        if (devices.isEmpty()) {
+                            Text(
+                                text = stringResource(
+                                    if (scanFinishedEmpty) R.string.no_devices_found else R.string.enable_board_bluetooth,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 10.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (!connected && connectionState != BleManager.STATE_CONNECTING && devices.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.pairing_guidance),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                    val duplicateNames = devices.groupingBy { it.name }.eachCount()
+                    devices.forEach { device ->
+                        Button(
+                            onClick = { viewModel.connect(device.address) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         ) {
-                            if (devices.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.scanning),
-                                    modifier = Modifier.padding(16.dp),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            } else {
-                                devices.forEach { device ->
-                                    DropdownMenuItem(
-                                        text = { Text("${device.name}  (${device.rssi} dBm)") },
-                                        onClick = {
-                                            selectedAddress = device.address
-                                            deviceMenuExpanded = false
-                                        },
-                                    )
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(device.name, style = MaterialTheme.typography.titleSmall)
+                                if (duplicateNames.getValue(device.name) > 1) {
+                                    Text(device.address, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                         }
-                    }
-
-                    ScanButton(
-                        active = connectionState == BleManager.STATE_SCANNING,
-                        enabled = connectionState != BleManager.STATE_CONNECTING && !connected,
-                        onClick = { viewModel.retry() },
-                    )
-                }
-
-                // 连接按钮
-                Button(
-                    onClick = {
-                        if (connected) {
-                            viewModel.disconnect()
-                        } else {
-                            val addr = selectedAddress
-                                ?: devices.firstOrNull()?.address
-                            if (addr != null) {
-                                viewModel.connect(addr)
-                                selectedAddress = addr
-                            } else {
-                                viewModel.retry()
-                            }
-                        }
-                    },
-                    enabled = when (connectionState) {
-                        BleManager.STATE_CONNECTING -> false
-                        BleManager.STATE_CONNECTED -> true
-                        else -> true
-                    },
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 12.dp),
-                ) {
-                    AnimatedContent(
-                        targetState = connectionState,
-                        transitionSpec = { fadeIn(tween(180)).togetherWith(fadeOut(tween(120))) },
-                        label = "btnText",
-                    ) { state ->
-                        Text(
-                            when (state) {
-                                BleManager.STATE_CONNECTED -> stringResource(R.string.disconnect)
-                                BleManager.STATE_CONNECTING -> stringResource(R.string.connecting)
-                                else -> stringResource(R.string.connect)
-                            },
-                        )
                     }
                 }
             }
@@ -322,12 +274,8 @@ fun ControlScreen(viewModel: MainViewModel) {
                                 }
                             }
                             Switch(
-                                checked = if (powerPending) pendingTarget ?: (dynamic?.isPowerOn == true) else dynamic?.isPowerOn == true,
-                                onCheckedChange = { on ->
-                                    pendingTarget = on
-                                    lastTarget = on
-                                    viewModel.sendPower(on)
-                                },
+                                checked = powerRequest?.takeUnless { it.timedOut }?.target ?: (dynamic?.isPowerOn == true),
+                                onCheckedChange = viewModel::sendPower,
                                 enabled = connected && dynamic != null,
                             )
                         }
@@ -465,11 +413,6 @@ fun ControlScreen(viewModel: MainViewModel) {
             DisconnectedOverlay(visible = !connected)
         }
 
-        // Snackbar：置于内容最上层，不被滚动内容或遮罩遮挡
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
     }
 }
 
@@ -588,36 +531,6 @@ private fun BluetoothIcon(connected: Boolean, active: Boolean) {
             contentDescription = null,
             tint = if (connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(20.dp),
-        )
-    }
-}
-
-/** 扫描按钮：扫描时持续旋转 */
-@Composable
-private fun ScanButton(active: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    val angle by animateFloatAsState(
-        targetValue = if (active) 360f else 0f,
-        animationSpec = if (active) {
-            infiniteRepeatable(tween(800, easing = LinearEasing), RepeatMode.Restart)
-        } else {
-            tween(200)
-        },
-        label = "scanAngle",
-    )
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier
-            .padding(start = 8.dp)
-            .size(48.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-    ) {
-        Icon(
-            imageVector = Icons.Filled.Refresh,
-            contentDescription = "扫描",
-            tint = if (active) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
-            modifier = Modifier.rotate(angle),
         )
     }
 }

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import cn.ntit.crps_compose.ble.BleManager
+import cn.ntit.crps_compose.ble.ConnectionProgress
 import cn.ntit.crps_compose.data.DynamicData
 import cn.ntit.crps_compose.data.StaticData
 import cn.ntit.crps_compose.theme.ThemeStore
@@ -28,6 +29,8 @@ import kotlinx.coroutines.launch
  * 所有曲线缓存访问仅发生在主线程（BLE 数据流在 Main 收集、图表帧循环在 Main 运行）。
  */
 class MainViewModel(app: Application) : AndroidViewModel(app) {
+
+    data class PowerRequest(val target: Boolean, val timedOut: Boolean = false)
 
     companion object {
         private const val PREFS_NAME = "crps_prefs"
@@ -95,7 +98,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ==================== BLE 状态透传 ====================
 
     val connectionState: StateFlow<Int> = ble.connectionState
+    val connectionProgress: StateFlow<ConnectionProgress> = ble.connectionProgress
     val scannedDevices: StateFlow<List<BleManager.ScannedDevice>> = ble.scannedDevices
+    val scanFinishedEmpty: StateFlow<Boolean> = ble.scanFinishedEmpty
     val connectedDevice: StateFlow<BleManager.ScannedDevice?> = ble.connectedDevice
     val dynamicData: StateFlow<DynamicData?> = ble.dynamicData
     val staticData: StateFlow<StaticData?> = ble.staticData
@@ -134,16 +139,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private var dataTimeoutJob: Job? = null
     private var staticTimeoutJob: Job? = null
+    private var autoConnectLastDevice = false
 
     // ==================== 电源命令 ====================
 
-    private val _powerPending = MutableStateFlow(false)
-    val powerPending: StateFlow<Boolean> = _powerPending.asStateFlow()
-
-    private val _powerTimeout = MutableStateFlow(false)
-    val powerTimeout: StateFlow<Boolean> = _powerTimeout.asStateFlow()
-
-    private var pendingPowerState = -1
+    private val _powerRequest = MutableStateFlow<PowerRequest?>(null)
+    val powerRequest: StateFlow<PowerRequest?> = _powerRequest.asStateFlow()
     private var pendingPowerSession = -1L
     private var nextPowerRequest = 0L
     private var pendingPowerRequest = 0L
@@ -188,55 +189,49 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // ==================== 启动 / 自动连接 ====================
 
-    /** 权限就绪后调用：恢复上次设备并启动扫描自动重连 */
+    /** 权限就绪后调用：仅扫描自动重连仍已绑定的上次设备。 */
     fun start() {
         if (!ble.isBluetoothEnabled()) {
             _errors.tryEmit("蓝牙未开启，请先开启蓝牙")
             return
         }
-        if (connectionState.value == BleManager.STATE_CONNECTED) return
+        if (connectionState.value != BleManager.STATE_DISCONNECTED) return
 
         val lastMac = prefs.getString(KEY_LAST_MAC, null)
-        if (lastMac != null) {
+        if (lastMac != null && ble.isDeviceBonded(lastMac)) {
+            autoConnectLastDevice = true
             ble.setLastConnectedAddress(lastMac)
             ble.startScan()
-            // 扫描兜底：10s 仍无设备则停止
-            viewModelScope.launch {
-                delay(10_000)
-                if (connectionState.value == BleManager.STATE_SCANNING) {
-                    ble.stopScan()
-                }
-            }
         }
     }
 
-    /** 用户重试：未连接则重新扫描 */
+    /** 用户查找设备：扫描后由用户选择，不抢连记忆设备。 */
     fun retry() {
-        if (connectionState.value != BleManager.STATE_CONNECTED) {
+        autoConnectLastDevice = false
+        if (connectionState.value == BleManager.STATE_DISCONNECTED) {
             ble.startScan()
         }
     }
 
     fun connect(address: String) {
+        autoConnectLastDevice = false
         resetSessionState()
         ble.connect(address)
     }
 
     fun disconnect() {
+        autoConnectLastDevice = false
         resetSessionState()
         ble.disconnect()
     }
 
     private fun autoConnectIfMatched() {
-        if (connectionState.value != BleManager.STATE_SCANNING) return
+        if (!autoConnectLastDevice || connectionState.value != BleManager.STATE_SCANNING) return
         val lastMac = prefs.getString(KEY_LAST_MAC, null) ?: return
+        if (!ble.isDeviceBonded(lastMac)) return
         val match = scannedDevices.value.firstOrNull { it.address == lastMac }
         match?.let { connect(it.address) }
     }
-
-    /** 当前选择设备（供控制页 UI 记住选择） */
-    val selectedDeviceAddress: kotlinx.coroutines.flow.MutableStateFlow<String?> =
-        MutableStateFlow(null)
 
     // ==================== 曲线追加 ====================
 
@@ -253,9 +248,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         resetDataTimeout()
 
         // Legacy peers lack command ids; even then feedback must follow a successful write.
-        if (_powerPending.value && pendingWriteComplete && pendingPowerSession == ble.sessionId &&
-            (pendingPowerToken == null || d.acknowledgement == pendingPowerToken) && d.pwr == pendingPowerState) {
-            _powerPending.value = false
+        val request = _powerRequest.value
+        if (request != null && !request.timedOut && pendingWriteComplete && pendingPowerSession == ble.sessionId &&
+            (pendingPowerToken == null || d.acknowledgement == pendingPowerToken) && d.isPowerOn == request.target) {
+            _powerRequest.value = null
             powerTimeoutJob?.cancel()
         }
     }
@@ -399,37 +395,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pendingPowerSession = ble.sessionId
         pendingPowerToken = request.takeIf { dynamicData.value?.acknowledgement != null }
         pendingWriteComplete = false
-        pendingPowerState = if (on) 1 else 0
-        _powerPending.value = true
-        _powerTimeout.value = false
+        _powerRequest.value = PowerRequest(on)
 
         powerTimeoutJob?.cancel()
         if (!ble.sendPowerCommand(on, pendingPowerToken) { success ->
-            if (session == ble.sessionId && request == pendingPowerRequest && _powerPending.value) {
+            if (session == ble.sessionId && request == pendingPowerRequest && _powerRequest.value?.timedOut == false) {
                 if (!success) {
-                    _powerPending.value = false
+                    _powerRequest.value = null
                     _errors.tryEmit("写入命令失败")
                 } else {
                     pendingWriteComplete = true
                     powerTimeoutJob = viewModelScope.launch {
                         delay(POWER_TIMEOUT_MS)
-                        if (_powerPending.value && request == pendingPowerRequest) {
-                            _powerPending.value = false
-                            _powerTimeout.value = true
+                        if (_powerRequest.value?.timedOut == false && request == pendingPowerRequest) {
+                            _powerRequest.value = _powerRequest.value?.copy(timedOut = true)
                         }
                     }
                 }
             }
         }) {
-            _powerPending.value = false
+            _powerRequest.value = null
             _errors.tryEmit("控制尚未就绪")
         }
     }
 
     fun confirmPowerRetry() {
-        if (pendingPowerState < 0 || pendingPowerSession != ble.sessionId) return
-        val lastOn = pendingPowerState == 1
-        sendPower(lastOn)
+        val target = _powerRequest.value?.takeIf { it.timedOut }?.target ?: return
+        if (pendingPowerSession != ble.sessionId) return
+        sendPower(target)
     }
 
     private fun resetSessionState() {
@@ -440,10 +433,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         dataTimeoutJob?.cancel()
         staticTimeoutJob?.cancel()
         powerTimeoutJob?.cancel()
-        pendingPowerState = -1
         pendingPowerSession = -1
-        _powerPending.value = false
-        _powerTimeout.value = false
+        _powerRequest.value = null
         _dataInterrupted.value = false
         _staticInterrupted.value = false
         clearChartData()

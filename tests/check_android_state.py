@@ -1,5 +1,5 @@
 from pathlib import Path
-import json,subprocess,hashlib,os
+import json,subprocess,hashlib,os,re
 ROOT=Path(__file__).resolve().parents[1]
 base=ROOT/'build/host-regression/state';base.mkdir(parents=True,exist_ok=True)
 toolchain=Path(os.environ.get('CRPS_ANDROID_TOOLCHAIN',str(ROOT/'build/host-regression/toolchain')))
@@ -9,6 +9,8 @@ files={}
 for name,rel in [('MainViewModel.kt','viewmodel/MainViewModel.kt'),('DynamicData.kt','data/DynamicData.kt'),('StaticData.kt','data/StaticData.kt'),('TelemetryJson.kt','data/TelemetryJson.kt')]:
  text=(root/rel).read_text();(src/name).write_text(text);files[rel]=hashlib.sha256(text.encode()).hexdigest()
 frame=(root/'ble/JsonFrameBuffer.kt').read_text();(src/'JsonFrameBuffer.kt').write_text(frame)
+progress=re.search(r'^enum class ConnectionProgress[^\n]*',(root/'ble/BleManager.kt').read_text(),re.M).group()
+(src/'ConnectionProgress.kt').write_text('package cn.ntit.crps_compose.ble\n'+progress+'\n')
 files['ble/JsonFrameBuffer.kt']=hashlib.sha256(frame.encode()).hexdigest()
 def put(name,s): (src/name).write_text(s)
 put('Context.kt',r'''
@@ -73,11 +75,13 @@ class BleManager {
  }
  data class ScannedDevice(val name:String,val address:String,val rssi:Int)
  val connectionState=MutableStateFlow(STATE_DISCONNECTED)
+ val connectionProgress=MutableStateFlow(ConnectionProgress.CONNECTING)
  private val _connectionState=connectionState
  private var receivedDynamic=false
  private fun markReady(){}
  private var powerWriteCallback:((Boolean)->Unit)?=null
  val scannedDevices=MutableStateFlow<List<ScannedDevice>>(emptyList())
+ val scanFinishedEmpty=MutableStateFlow(false)
  val connectedDevice=MutableStateFlow<ScannedDevice?>(null)
  private val _dynamicData=MutableStateFlow<DynamicData?>(null);val dynamicData=_dynamicData.asStateFlow()
  private val _staticData=MutableStateFlow<StaticData?>(null);val staticData=_staticData.asStateFlow()
@@ -88,9 +92,10 @@ class BleManager {
  private val dataBuffer=JsonFrameBuffer();private val staticBuffer=JsonFrameBuffer()
  var gatt:FakeGatt?=null;private var address:String?=null
  fun getLastConnectedAddress()=address;fun setLastConnectedAddress(s:String){address=s}
+ var bonded=true;fun isDeviceBonded(s:String)=bonded
  fun isBluetoothEnabled()=true;fun startScan(){connectionState.value=STATE_SCANNING};fun stopScan(){connectionState.value=STATE_DISCONNECTED}
  fun connect(s:String){sessionId++;_dynamicData.value=null;_staticData.value=null;address=s;gatt=FakeGatt(s,true);connectedDevice.value=ScannedDevice(s,s,0);connectionState.value=STATE_CONNECTED}
- fun disconnect(){sessionId++;powerWriteCallback?.invoke(false);powerWriteCallback=null;_dynamicData.value=null;_staticData.value=null;gatt=null;connectionState.value=STATE_DISCONNECTED;dataBuffer.clear();staticBuffer.clear();connectedDevice.value=null}
+ fun disconnect(){sessionId++;powerWriteCallback?.invoke(false);powerWriteCallback=null;_dynamicData.value=null;_staticData.value=null;gatt=null;connectionState.value=STATE_DISCONNECTED;dataBuffer.clear();staticBuffer.clear();connectedDevice.value=null;scannedDevices.value=emptyList()}
  var deferWrites=false;val queued=mutableListOf<Runnable>()
  var autoCompleteWrites=true
  fun completeWrite(success:Boolean=true){val callback=powerWriteCallback;powerWriteCallback=null;callback?.invoke(success)}
@@ -112,6 +117,7 @@ import cn.ntit.crps_compose.ble.FakeGatt
 import cn.ntit.crps_compose.ble.JsonFrameBuffer
 import cn.ntit.crps_compose.viewmodel.MainViewModel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.*
 import org.json.JSONObject
 fun dynamic(rt:Int,pwr:Int=1,vout:Float=12f)=JSONObject().put("vin",230).put("iin",2).put("vout",vout).put("iout",10).put("pout",120).put("eff",26).put("fan",1000).put("t1",40).put("t2",42).put("rt",rt).put("pwr",pwr).put("si",0).put("sn",0).put("st",0).put("sf",0).toString()
@@ -149,6 +155,22 @@ fun frameChecks(){
 fun main(){
  frameChecks()
  scenario {v,b->
+  v.disconnect();runCurrent();b.bonded=false;v.start();runCurrent()
+  check(b.connectionState.value==BleManager.STATE_DISCONNECTED)
+  b.bonded=true;v.start();runCurrent();check(b.connectionState.value==BleManager.STATE_SCANNING)
+  b.bonded=false;b.scannedDevices.value=listOf(BleManager.ScannedDevice("A","A",0));runCurrent()
+  check(b.connectionState.value==BleManager.STATE_SCANNING)
+  b.bonded=true;b.scannedDevices.value=emptyList();runCurrent()
+  b.scannedDevices.value=listOf(BleManager.ScannedDevice("A","A",0));runCurrent()
+  check(b.connectionState.value==BleManager.STATE_CONNECTED)
+  v.disconnect();runCurrent();v.retry();runCurrent()
+  b.scannedDevices.value=emptyList();runCurrent()
+  b.scannedDevices.value=listOf(BleManager.ScannedDevice("A","A",0),BleManager.ScannedDevice("B","B",0));runCurrent()
+  check(b.connectionState.value==BleManager.STATE_SCANNING)
+  v.disconnect();runCurrent();check(b.connectionState.value==BleManager.STATE_DISCONNECTED)
+  println("PASS startup reconnect requires retained bond; explicit search offers remembered and other devices without auto selecting")
+ }
+ scenario {v,b->
   for(i in 0 until 8402){
    SystemClock.now=i*250L;b.receiveDynamic(dynamic(i/4,1,12f+(i%2)*0.01f));runCurrent()
    check(v.xTimes.size==v.yVout.size && v.xTimes.size==v.yT2.size)
@@ -170,15 +192,15 @@ fun main(){
   b.receiveDynamic(dynamic(1));b.receiveStatic(stat());runCurrent()
   check(!v.dataInterrupted.value&&!v.staticInterrupted.value)
   v.sendPower(true);runCurrent();check(b.gatt!!.writes==listOf(1));b.receiveDynamic(dynamic(2));runCurrent()
-  check(!v.powerPending.value)
+  check(v.powerRequest.value==null)
   println("PASS F10 first-packet watchdog starts at connection and healthy data/control recover")
  }
  scenario {v,b->
   b.receiveDynamic(dynamic(1));b.receiveStatic(stat("A-MAKER"));runCurrent();check(v.xTimes.size==1)
-  v.sendPower(false);runCurrent();advanceTimeBy(5001);runCurrent();check(v.powerTimeout.value)
+  v.sendPower(false);runCurrent();advanceTimeBy(5001);runCurrent();check(v.powerRequest.value?.timedOut == true)
   v.disconnect();runCurrent();v.connect("B");runCurrent()
   check(v.dynamicData.value==null&&v.staticData.value==null&&v.xTimes.isEmpty())
-  check(!v.powerTimeout.value&&!v.powerPending.value)
+  check(v.powerRequest.value==null)
   v.confirmPowerRetry();runCurrent();check(b.gatt!!.writes.isEmpty())
   b.receiveDynamic(dynamic(3));runCurrent();v.sendPower(true);runCurrent();check(b.gatt!!.writes==listOf(1))
   println("PASS F11 switch clears telemetry/history/pending retry; new explicit command works")
@@ -199,13 +221,13 @@ fun main(){
  }
  scenario {v,b->
   b.receiveDynamic(dynamic(1));runCurrent();v.sendPower(false);runCurrent()
-  check(v.powerPending.value)
+  check(v.powerRequest.value?.timedOut == false)
   for(bad in listOf("{}", "{\"pwr\":0}", JSONObject(dynamic(2,0)).put("pwr","0").toString(),
     JSONObject(dynamic(2,0)).put("pwr",JSONObject.NULL).toString(), JSONObject(dynamic(2,0)).put("st",0.5).toString(),
     JSONObject(dynamic(2,0)).put("proto",2).toString(), JSONObject(dynamic(2,0)).put("vin","NaN").toString())) {
-   b.receiveDynamic(bad);runCurrent();check(v.powerPending.value&&v.dynamicData.value!!.pwr==1)
+   b.receiveDynamic(bad);runCurrent();check(v.powerRequest.value?.timedOut == false&&v.dynamicData.value!!.pwr==1)
   }
-  b.receiveDynamic(dynamic(2,0));runCurrent();check(!v.powerPending.value)
+  b.receiveDynamic(dynamic(2,0));runCurrent();check(v.powerRequest.value==null)
   println("PASS A03 missing, mistyped and unsupported packets cannot confirm OFF; complete telemetry can")
  }
  scenario {v,b->
@@ -222,19 +244,19 @@ fun main(){
  scenario {v,b->
   fun packet(seq:Int,power:Int,ack:Int)=JSONObject(dynamic(seq,power)).put("seq",seq).put("ack",ack).toString()
   b.receiveDynamic(packet(1,1,0));runCurrent();b.deferWrites=true;v.sendPower(false);runCurrent()
-  b.receiveDynamic(packet(2,0,1));runCurrent();check(v.powerPending.value&&b.gatt!!.writes.isEmpty())
+  b.receiveDynamic(packet(2,0,1));runCurrent();check(v.powerRequest.value?.timedOut == false&&b.gatt!!.writes.isEmpty())
   b.autoCompleteWrites=false;b.flushWrites();runCurrent()
-  b.receiveDynamic(packet(3,0,1));runCurrent();check(v.powerPending.value)
-  b.completeWrite();b.receiveDynamic(packet(4,0,0));runCurrent();check(v.powerPending.value)
-  b.receiveDynamic(packet(5,0,1));runCurrent();check(!v.powerPending.value)
+  b.receiveDynamic(packet(3,0,1));runCurrent();check(v.powerRequest.value?.timedOut == false)
+  b.completeWrite();b.receiveDynamic(packet(4,0,0));runCurrent();check(v.powerRequest.value?.timedOut == false)
+  b.receiveDynamic(packet(5,0,1));runCurrent();check(v.powerRequest.value==null)
   println("PASS command confirmation requires completed write, matching command token and observed target state")
  }
  scenario {v,b->
   b.receiveDynamic(JSONObject(dynamic(1,0)).put("ack",0).toString());runCurrent()
   b.deferWrites=true;v.sendPower(true);v.sendPower(false);runCurrent()
   check(b.queued.size==2);b.flushWrites();runCurrent();check(b.gatt!!.writes==listOf(1,0))
-  b.receiveDynamic(JSONObject(dynamic(2,0)).put("ack",1).toString());runCurrent();check(v.powerPending.value)
-  b.receiveDynamic(JSONObject(dynamic(3,0)).put("ack",2).toString());runCurrent();check(!v.powerPending.value)
+  b.receiveDynamic(JSONObject(dynamic(2,0)).put("ack",1).toString());runCurrent();check(v.powerRequest.value?.timedOut == false)
+  b.receiveDynamic(JSONObject(dynamic(3,0)).put("ack",2).toString());runCurrent();check(v.powerRequest.value==null)
   println("PASS rapid ON/OFF retains last intent; earlier acknowledgement cannot confirm cancellation")
  }
  scenario {v,b->
@@ -244,6 +266,28 @@ fun main(){
   check(v.staticInterrupted.value)
   b.receiveStatic(JSONObject(stat()).put("seq",2).toString());runCurrent();check(!v.staticInterrupted.value)
   println("PASS static sampling sequence expires at 45 seconds; a new sweep restores identity")
+ }
+ scenario {v,b->
+  b.receiveDynamic(dynamic(1,0));runCurrent()
+  b.deferWrites=true;v.sendPower(true);runCurrent()
+  check(v.powerRequest.first() == MainViewModel.PowerRequest(true))
+  check(v.dynamicData.value?.isPowerOn == false && b.queued.size == 1)
+  v.sendPower(false);runCurrent()
+  check(v.powerRequest.first() == MainViewModel.PowerRequest(false) && b.queued.size == 2)
+  b.flushWrites();runCurrent();b.receiveDynamic(dynamic(2,0));runCurrent()
+  check(v.powerRequest.value == null)
+
+  b.deferWrites=false;v.sendPower(true);runCurrent();advanceTimeBy(5001);runCurrent()
+  check(v.powerRequest.value == MainViewModel.PowerRequest(true, timedOut=true))
+  val writes = b.gatt!!.writes.toList()
+  check(v.dataInterrupted.value)
+  v.confirmPowerRetry();runCurrent();check(b.gatt!!.writes == writes)
+  b.receiveDynamic(dynamic(3,0));runCurrent();v.confirmPowerRetry();runCurrent()
+  check(b.gatt!!.writes == writes + 1 && v.powerRequest.value == MainViewModel.PowerRequest(true))
+  b.receiveDynamic(dynamic(4,1));runCurrent();check(v.powerRequest.value == null)
+  b.autoCompleteWrites=false;v.sendPower(false);runCurrent();b.completeWrite(false);runCurrent()
+  check(v.powerRequest.value == null)
+  println("PASS late observers read the pending target without writing; replacement, failure, stale retry and fresh retry preserve command semantics")
  }
  println("Original VM/data/selected BLE functions tested; Android and GATT are adapters. No physical device or Compose rendering.")
 }

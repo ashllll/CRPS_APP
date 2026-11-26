@@ -138,14 +138,13 @@ fun ChartScreen(viewModel: MainViewModel) {
     // 视口是否已锚定（锚定前不绘制曲线，避免切换时的圆点错位）
     var viewReady by remember { mutableStateOf(false) }
 
-    // 断连时退出绘制（数据缓存会随设备切换清空）
-    LaunchedEffect(connected) {
+    // 帧循环只在「已连接且数据未中断」时运行：断连/断流后不再逐帧唤醒，
+    // 恢复时循环重启并重新锚定最新点（断连时清 ready，数据缓存会随设备切换清空）。
+    LaunchedEffect(connected, interrupted) {
         if (!connected) viewReady = false
-    }
-
-    // 帧循环：右边缘锁定最新点；预热期窗口自适应（数据不足一个窗口时铺满整条），
-    // 数据攒够后进入固定窗口滚动。用 wall-clock 连续推进，保证 60fps 丝滑。
-    LaunchedEffect(Unit) {
+        if (!connected || interrupted) return@LaunchedEffect
+        // 右边缘锁定最新点；预热期窗口自适应（数据不足一个窗口时铺满整条），
+        // 数据攒够后进入固定窗口滚动。用 wall-clock 连续推进，保证 60fps 丝滑。
         var anchorTimeNs = 0L
         var anchorX = 0f
         while (true) {
@@ -613,7 +612,7 @@ private fun SingleLineChart(
         }
         smooth.value = bLo to bHi
 
-        // 右缘虚拟锚点：X 锁视口右缘（最远延伸 0.5s 到最新数据），Y 值域平滑趋近最新值
+        // 右缘虚拟锚点：X 锁视口右缘（最远延伸 VIRT_EXT_SEC=2.5s 到最新数据），Y 值域平滑趋近最新值
         val yBase = bHi - bLo
         val headTarget = values[values.size - 1]
         val hv = headY.value

@@ -1,7 +1,6 @@
 package cn.ntit.crps_compose.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -18,11 +17,10 @@ fun AnimatedNumber(
     modifier: Modifier = Modifier,
     style: TextStyle,
     format: (Float) -> String,
-    springy: Boolean = false,
 ) {
     val animated by animateFloatAsState(
         targetValue = target,
-        animationSpec = if (springy) spring(stiffness = 200f) else tween(durationMillis = 280),
+        animationSpec = tween(durationMillis = 280),
         label = "animatedNumber",
     )
     androidx.compose.material3.Text(

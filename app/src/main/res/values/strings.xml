@@ -9,13 +9,23 @@
 
     <!-- 控制页 -->
     <string name="device_connection">设备连接</string>
-    <string name="select_device">选择 CRPS 设备…</string>
-    <string name="connect">连接</string>
+    <string name="find_device">查找设备</string>
+    <string name="enable_board_bluetooth">如果开发板蓝牙还没开启，按住板上的蓝牙键约 2 秒后松开。</string>
+    <string name="no_devices_found">未找到设备。确认开发板蓝牙已开启。若未开启，按住蓝牙键约 2 秒后松开，再重新查找。</string>
+    <string name="connected_device_unknown">已连接设备</string>
+    <string name="cancel_search">取消搜索</string>
+    <string name="cancel_connection">取消连接</string>
     <string name="connecting">连接中…</string>
     <string name="disconnect">断开连接</string>
     <string name="not_connected">未连接</string>
     <string name="connected">已连接</string>
     <string name="scanning">正在搜索设备…</string>
+    <string name="progress_connecting">正在连接 CRPS 设备…</string>
+    <string name="progress_first_pairing">首次配对中</string>
+    <string name="progress_verifying">正在验证设备连接…</string>
+    <string name="progress_waiting_data">正在等待首条设备数据…</string>
+    <string name="pairing_guidance">点设备名称连接。首次使用时，请在手机上确认配对并输入开发板显示的六位码。</string>
+    <string name="enter_board_code">在手机的系统配对框中输入开发板显示的六位码。</string>
     <string name="power_state">电源状态</string>
     <string name="power_on">电源运行中</string>
     <string name="power_off">电源关闭</string>

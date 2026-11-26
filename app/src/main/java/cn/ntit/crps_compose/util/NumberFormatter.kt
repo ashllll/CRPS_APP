@@ -5,7 +5,7 @@ import java.util.Locale
 /** 数值格式化工具：与旧版 CRPS Monitor 输出格式保持一致 */
 object NumberFormatter {
 
-    fun voltage(v: Float): String = String.format(Locale.US, "%.1f", v)
+    fun voltage(v: Float): String = String.format(Locale.US, "%.2f", v)
 
     fun current(a: Float): String = String.format(Locale.US, "%.2f", a)
 
@@ -31,5 +31,5 @@ object NumberFormatter {
         }
     }
 
-    fun hex(value: Int): String = String.format(Locale.US, "0x%04X", value and 0xFFFF)
+    fun hex(value: Int): String = String.format(Locale.US, "0x%02X", value and 0xFFFF)
 }
